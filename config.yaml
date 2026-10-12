@@ -1,0 +1,13 @@
+data:
+  chicago_taxi:
+    file_path: "data/raw/Taxi_Trips_-_2024.csv"
+  
+  noaa_api:
+    base_url: "https://www.ncei.noaa.gov/cdo-web/api/v2/data"
+    token: "FOUMfnUoqYtJqFzWWqfWfhYQnDgcstAx"  # Токен
+    station_id: "GHCND:USW00094846"  # Станция аэропорта О'Хара (Чикаго)
+    start_date: "2024-01-01"
+    end_date: "2024-02-29"
+    datatype_ids: ["TAVG", "PRCP", "AWND"]  # Средняя температура, осадки, скорость ветра
+    
+  top_areas: [32, 76, 8, 7, 6, 33, 14, 23, 27, 28]
