@@ -1,13 +1,19 @@
+import sys
+import os
 import pandas as pd
 import requests
 import yaml
-import os
 import logging
 from pathlib import Path
+from datetime import datetime, timedelta
+
+# Добавляем путь к текущей папке, чтобы импортировать database.py
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from database import Database
 
 
 def setup_logging():
-    # Настройка логирования в файл и консоль
+    # Настройка логирования
     log_dir = Path('logs')
     log_dir.mkdir(exist_ok=True)
     
@@ -23,30 +29,30 @@ def setup_logging():
 
 
 def load_config(config_path='config.yaml'):
-    # Загрузка конфигурации из YAML файла
+    # Загрузка конфигурации
     with open(config_path, 'r', encoding='utf-8') as f:
         return yaml.safe_load(f)
 
 
 def load_chicago_taxi_data(file_path, logger):
-    # Загрузка и агрегация данных о поездках такси
-    logger.info(f"Начинаю загрузку данных из {file_path}")
+    # Загрузка и агрегация данных о поездках такси из CSV
+    logger.info(f"Начинаю загрузку данных Chicago Taxi из {file_path}")
     
     if not os.path.exists(file_path):
         raise FileNotFoundError(f"Файл не найден: {file_path}")
     
-    # Читаем нужных колонок
-    cols = ['Trip Start Timestamp', 'Pickup Community Area',
+    cols = ['Trip Start Timestamp', 'Pickup Community Area', 
             'Pickup Centroid Latitude', 'Pickup Centroid Longitude']
     
+    logger.info("Чтение CSV файла")
     df = pd.read_csv(file_path, usecols=cols, low_memory=False)
     
     # Преобразуем время
-    df['Trip Start Timestamp'] = pd.to_datetime(df['Trip Start Timestamp'])
+    df['Trip Start Timestamp'] = pd.to_datetime(df['Trip Start Timestamp'], format='mixed')
     
-    # Фильтруем период
-    df = df[(df['Trip Start Timestamp'] >= '2024-01-01') &
-            (df['Trip Start Timestamp'] < '2024-03-01')]
+    # Оставляем только 2024 год
+    df = df[(df['Trip Start Timestamp'] >= '2024-01-01') & 
+            (df['Trip Start Timestamp'] < '2025-01-01')]
     
     # Убираем пустые районы
     df = df.dropna(subset=['Pickup Community Area'])
@@ -66,65 +72,86 @@ def load_chicago_taxi_data(file_path, logger):
     
     demand_hourly = demand_hourly.merge(coords, on='Pickup Community Area', how='left')
     
-    logger.info(f"Загружено и агрегировано {len(demand_hourly)} записей о спросе")
+    # Приводим час к строке для SQLite
+    demand_hourly['hour'] = demand_hourly['hour'].astype(str)
+    
+    # Переименовываем колонки для соответствия схеме БД
+    demand_hourly = demand_hourly.rename(columns={
+        'Pickup Community Area': 'pickup_community_area',
+        'Pickup Centroid Latitude': 'latitude',
+        'Pickup Centroid Longitude': 'longitude'
+    })
+    
+    logger.info(f"Загружено и агрегировано {len(demand_hourly)} записей о спросе за 2024 год")
     return demand_hourly
 
 
-def fetch_noaa_weather(config, logger):
-    # Загрузка погодных данных из NOAA API
-    logger.info("Начинаю загрузку данных NOAA API")
+def fetch_noaa_weather_incremental(db, config, logger):
+    # Инкрементальная загрузка погодных данных из NOAA API
+    logger.info("Начинаю инкрементальную загрузку данных NOAA API")
     
     base_url = config['base_url']
     token = config['token']
     station_id = config['station_id']
-    start_date = config['start_date']
-    end_date = config['end_date']
     datatype_ids = config['datatype_ids']
+    end_date = config.get('end_date', '2024-12-31')
     
     headers = {'token': token}
     all_results = []
     
-    # Делаем один запрос за весь период 
-    try:
-        params = {
-            'datasetid': 'GHCND',
-            'stationid': station_id,
-            'startdate': start_date,
-            'enddate': end_date,
-            'datatypeid': ','.join(datatype_ids),
-            'limit': 1000,
-            'units': 'metric'
-        }
-        
-        response = requests.get(base_url, headers=headers, params=params, timeout=30)
-        response.raise_for_status()
-        
-        data = response.json()
-        
-        # Отладка
-        if 'results' in data:
-            all_results = data['results']
-            logger.info(f"Всего получено записей от NOAA: {len(all_results)}")
-            
-            if len(all_results) > 0:
-                # Первые записи
-                logger.info(f"Пример первой записи: {all_results[0]}")
-                logger.info(f"Пример второй записи: {all_results[1] if len(all_results) > 1 else 'нет'}")
-                
-                # Покажем уникальные типы данных
-                datatypes = set(r.get('datatype', '') for r in all_results)
-                logger.info(f"Уникальные типы данных в ответе: {datatypes}")
-        else:
-            logger.warning(f"В ответе NOAA нет ключа 'results'. Полный ответ: {data}")
-            
-    except Exception as e:
-        logger.error(f"Ошибка при запросе к NOAA: {e}")
+    # Проверяем, до какой даты уже есть данные в БД
+    available = db.get_available_dates()
+    
+    if available and available.get('max'):
+        # Берем дату из БД и прибавляем 1 день
+        last_date = datetime.fromisoformat(available['max'])
+        start_date = (last_date + timedelta(days=1)).strftime('%Y-%m-%d')
+        logger.info(f"В БД данные есть до {available['max']}. Докачиваем с {start_date}")
+    else:
+        start_date = config.get('start_date', '2024-01-01')
+        logger.info(f"В БД нет данных о погоде. Загружаем с {start_date}")
+    
+    # Если дата начала больше даты конца, ничего не делаем
+    if start_date > end_date:
+        logger.info("Все данные о погоде уже загружены.")
         return pd.DataFrame()
+    
+    date_range = pd.date_range(start_date, end_date, freq='D')
+    
+    for current_date in date_range:
+        date_str = current_date.strftime('%Y-%m-%d')
+        
+        try:
+            params = {
+                'datasetid': 'GHCND',
+                'stationid': station_id,
+                'startdate': date_str,
+                'enddate': date_str,
+                'datatypeid': ','.join(datatype_ids),
+                'limit': 1000,
+                'units': 'metric'
+            }
+            
+            response = requests.get(base_url, headers=headers, params=params, timeout=10)
+            response.raise_for_status()
+            
+            data = response.json()
+            
+            if 'results' in data:
+                all_results.extend(data['results'])
+            else:
+                logger.warning(f"Нет данных за {date_str}")
+                
+        except requests.exceptions.Timeout:
+            logger.error(f"Таймаут при запросе данных за {date_str}")
+        except requests.exceptions.RequestException as e:
+            logger.error(f"Ошибка при запросе данных за {date_str}: {e}")
+        except Exception as e:
+            logger.error(f"Неизвестная ошибка при обработке {date_str}: {e}")
     
     # Преобразуем JSON в таблицу
     if all_results:
         weather_df = pd.DataFrame(all_results)
-        logger.info(f"Колонки DataFrame: {list(weather_df.columns)}")
         
         if 'datatype' in weather_df.columns:
             weather_df['datatype'] = weather_df['datatype'].str.upper()
@@ -137,77 +164,61 @@ def fetch_noaa_weather(config, logger):
         ).reset_index()
         
         weather_pivot['date'] = pd.to_datetime(weather_pivot['date'])
-        weather_pivot['hour'] = weather_pivot['date'].dt.floor('h')
+        weather_pivot['hour'] = weather_pivot['date'].dt.floor('h').astype(str)
         
-        logger.info(f"Колонки после pivot: {list(weather_pivot.columns)}")
-        logger.info(f"Загружено {len(weather_pivot)} записей о погоде")
+        logger.info(f"Получено {len(weather_pivot)} новых записей о погоде")
         return weather_pivot
     else:
-        logger.warning("Данные NOAA не получены")
+        logger.warning("Новые данные NOAA не получены")
         return pd.DataFrame()
 
 
-def check_idempotency(output_path, logger):
-    # Проверка идемпотентности
-    if os.path.exists(output_path):
-        logger.info(f"Файл {output_path} уже существует.")
-        return True
-    return False
-
-
 def main():
-    # Функция ETL-пайплайна
+    # Главная функция ETL-пайплайна
     logger = setup_logging()
     
-    logger.info("Запуск ETL-пайплана")
+    logger.info("Запуск ETL-пайплайна")
     
     try:
-        # Загрузка конфигурации
         config = load_config('config.yaml')
         logger.info("Конфигурация загружена")
         
-        taxi_df = load_chicago_taxi_data(
-            config['data']['chicago_taxi']['file_path'],
-            logger
+        # Инициализация БД
+        db = Database(config['database']['path'])
+        logger.info(f"База данных инициализирована: {config['database']['path']}")
+        
+        # Загрузка данных о поездках
+        stats = db.get_statistics()
+        if stats.get('taxi_trips', 0) == 0:
+            logger.info("Таблица taxi_trips пуста. Начинаем полную загрузку CSV")
+            taxi_df = load_chicago_taxi_data(
+                config['data']['chicago_taxi']['file_path'],
+                logger
+            )
+            db.save_taxi_data(taxi_df)
+            db.log_etl_run('chicago_taxi', len(taxi_df), 
+                          '2024-01-01', '2024-12-31', 'success')
+        else:
+            logger.info(f"В таблице taxi_trips уже есть {stats['taxi_trips']} записей.")
+        
+        # Инкрементальная загрузка погоды
+        weather_df = fetch_noaa_weather_incremental(
+            db, config['data']['noaa_api'], logger
         )
         
-        weather_df = fetch_noaa_weather(
-            config['data']['noaa_api'],
-            logger
-        )
-        
-        # Объединение данных
         if not weather_df.empty:
-            # Проверка колонок
-            available_cols = [c for c in ['TAVG', 'PRCP', 'AWND'] if c in weather_df.columns]
-            logger.info(f"Доступные погодные колонки: {available_cols}")
-            
-            if available_cols:
-                merged_df = taxi_df.merge(
-                    weather_df[['hour'] + available_cols],
-                    on='hour',
-                    how='left'
-                )
-                logger.info(f"Объединено {len(merged_df)} записей")
-            else:
-                merged_df = taxi_df
-                logger.warning("Ни одна из ожидаемых колонок не найдена")
+            db.save_weather_data(weather_df)
+            db.log_etl_run('noaa_api', len(weather_df),
+                          weather_df['date'].min().strftime('%Y-%m-%d'),
+                          weather_df['date'].max().strftime('%Y-%m-%d'),
+                          'success')
         else:
-            merged_df = taxi_df
-            logger.warning("Данные о погоде отсутствуют")
+            db.log_etl_run('noaa_api', 0, '2024-01-01', '2024-12-31', 'skipped', 'No new data')
         
-        # Сохранение результата
-        output_dir = Path('data/processed')
-        output_dir.mkdir(exist_ok=True)
-        output_path = output_dir / 'merged_data.csv'
-        
-        if not check_idempotency(str(output_path), logger):
-            merged_df.to_csv(str(output_path), index=False)
-            logger.info(f"Данные сохранены в {output_path}")
-        else:
-            logger.info("Данные уже существуют")
-        
-        logger.info("ETL-Пайплан завершён")
+        # Итоговая статистика
+        final_stats = db.get_statistics()
+        logger.info(f"Итоговая статистика БД: {final_stats}")
+        logger.info("ETL-пайплайн завершён")
         
     except Exception as e:
         logger.error(f"Критическая ошибка: {e}")
