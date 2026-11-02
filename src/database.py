@@ -113,13 +113,19 @@ class Database:
                      chunksize=1000)
             logger.info(f"Сохранено {len(df)} записей о погоде в БД")
     
-    def save_features(self, df):
+    def save_features(self, df, replace=False):
         # Сохранение признаков с проверкой дубликатов
         with self.get_connection() as conn:
-            df.to_sql('features', conn, if_exists='append',
-                     index=False, method='multi',
-                     chunksize=1000)
-            logger.info(f"Сохранено {len(df)} записей признаков в БД")
+            if replace:
+                df.to_sql('features', conn, if_exists='replace',
+                         index=False, method='multi',
+                         chunksize=50)
+                logger.info(f"Таблица features пересоздана. Сохранено {len(df)} записей")
+            else:
+                df.to_sql('features', conn, if_exists='append',
+                         index=False, method='multi',
+                         chunksize=50)
+                logger.info(f"Сохранено {len(df)} записей признаков в БД")
     
     def load_taxi_data(self, start_date=None, end_date=None, areas=None):
         # Загрузка данных о поездках с фильтрацией по периоду и районам
