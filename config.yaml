@@ -1,13 +1,107 @@
+project:
+  name: "taxi-demand-chicago"
+  version: "0.2.0"
+  description: "Прогноз спроса на такси по районам Чикаго"
+
+# База данных SQLite
+database:
+  type: "sqlite"
+  path: "data/taxi_chicago.db"
+
+# Источники данных
 data:
+  # Chicago Taxi
   chicago_taxi:
     file_path: "data/raw/Taxi_Trips_-_2024.csv"
-  
+    columns:
+      timestamp: "Trip Start Timestamp"
+      area: "Pickup Community Area"
+      latitude: "Pickup Centroid Latitude"
+      longitude: "Pickup Centroid Longitude"
+    # Период загрузки 
+    # start_date: "2024-01-01" 
+    # end_date: "2024-12-31"
+
+  # NOAA API
   noaa_api:
     base_url: "https://www.ncei.noaa.gov/cdo-web/api/v2/data"
-    token: "FOUMfnUoqYtJqFzWWqfWfhYQnDgcstAx"  # Токен
-    station_id: "GHCND:USW00094846"  # Станция аэропорта О'Хара (Чикаго)
+    token: "FOUMfnUoqYtJqFzWWqfWfhYQnDgcstAx"
+    station_id: "GHCND:USW00094846"
+    dataset_id: "GHCND"
+    datatype_ids: ["TAVG", "PRCP", "AWND"]
+    units: "metric"
+    limit_per_request: 1000
+    request_timeout: 10
+    # Период загрузки погоды
     start_date: "2024-01-01"
-    end_date: "2024-02-29"
-    datatype_ids: ["TAVG", "PRCP", "AWND"]  # Средняя температура, осадки, скорость ветра
-    
+    end_date: "2024-12-31"
+
+  # Районы Чикаго
   top_areas: [32, 76, 8, 7, 6, 33, 14, 23, 27, 28]
+
+# Формирование признаков
+features:
+  # Лаговые признаки (часы)
+  lags: [1, 2, 3, 6, 12, 24, 168]
+
+  # Скользящие окна (часы)
+  rolling_windows:
+    trip_count: [3, 6, 12]
+    PRCP: [3, 6]
+    AWND: [3, 6]
+
+  # Календарные признаки
+  calendar_features:
+    - hour_of_day
+    - day_of_week
+    - is_weekend
+    - day_of_month
+    - month
+
+  # Кодирование категориальных признаков
+  categorical_encoding:
+    method: "one_hot"
+    column: "Pickup Community Area"
+
+# Модели
+models:
+  baseline:
+    type: "naive"
+    lag: 24
+
+  catboost:
+    type: "catboost"
+    iterations: 100
+    depth: 6
+    learning_rate: 0.1
+    loss_function: "RMSE"
+    random_seed: 42
+    verbose: false
+
+  prophet:
+    type: "prophet"
+    yearly_seasonality: false
+    weekly_seasonality: true
+    daily_seasonality: true
+    changepoint_prior_scale: 0.05
+
+# Валидация
+validation:
+  method: "time_series_split"
+  test_size: 0.2
+  random_seed: 42
+
+# Дашборд
+dashboard:
+  framework: "streamlit"
+  host: "localhost"
+  port: 8501
+  title: "Taxi Demand Chicago Dashboard"
+  # Период по умолчанию для отображения 
+  default_period_days: 30
+
+# Логирование
+logging:
+  level: "INFO"
+  file: "logs/etl_log.txt"
+  format: "%(asctime)s - %(levelname)s - %(message)s"
