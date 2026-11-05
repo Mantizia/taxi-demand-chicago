@@ -93,7 +93,7 @@ def encode_categorical_features(df, categorical_col='pickup_community_area'):
     )
     
     # Объединяем с исходным DataFrame
-    df = pd.concat([df.drop(columns=[categorical_col]), encoded_df], axis=1)
+    df = pd.concat([df, encoded_df], axis=1)
     
     return df
 
