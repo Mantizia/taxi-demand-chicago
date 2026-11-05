@@ -99,14 +99,17 @@ def fetch_noaa_weather_incremental(db, config, logger):
     headers = {'token': token}
     all_results = []
     
-    # Проверяем, до какой даты уже есть данные в БД
-    available = db.get_available_dates()
+    # Проверяем, до какой даты уже есть данные о погоде в БД
+    with db.get_connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT MAX(hour) FROM weather_data")
+        result = cursor.fetchone()
     
-    if available and available.get('max'):
-        # Берем дату из БД и прибавляем 1 день
-        last_date = datetime.fromisoformat(available['max'])
+    if result and result[0]:
+        # Берем дату из weather_data и прибавляем 1 день
+        last_date = datetime.fromisoformat(result[0])
         start_date = (last_date + timedelta(days=1)).strftime('%Y-%m-%d')
-        logger.info(f"В БД данные есть до {available['max']}. Докачиваем с {start_date}")
+        logger.info(f"В БД данные о погоде есть до {result[0]}. Докачиваем с {start_date}")
     else:
         start_date = config.get('start_date', '2024-01-01')
         logger.info(f"В БД нет данных о погоде. Загружаем с {start_date}")
@@ -121,33 +124,45 @@ def fetch_noaa_weather_incremental(db, config, logger):
     for current_date in date_range:
         date_str = current_date.strftime('%Y-%m-%d')
         
-        try:
-            params = {
-                'datasetid': 'GHCND',
-                'stationid': station_id,
-                'startdate': date_str,
-                'enddate': date_str,
-                'datatypeid': ','.join(datatype_ids),
-                'limit': 1000,
-                'units': 'metric'
-            }
-            
-            response = requests.get(base_url, headers=headers, params=params, timeout=10)
-            response.raise_for_status()
-            
-            data = response.json()
-            
-            if 'results' in data:
-                all_results.extend(data['results'])
-            else:
-                logger.warning(f"Нет данных за {date_str}")
+        # Попытка с повторами 
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                params = {
+                    'datasetid': 'GHCND',
+                    'stationid': station_id,
+                    'startdate': date_str,
+                    'enddate': date_str,
+                    'datatypeid': ','.join(datatype_ids),
+                    'limit': 1000,
+                    'units': 'metric'
+                }
                 
-        except requests.exceptions.Timeout:
-            logger.error(f"Таймаут при запросе данных за {date_str}")
-        except requests.exceptions.RequestException as e:
-            logger.error(f"Ошибка при запросе данных за {date_str}: {e}")
-        except Exception as e:
-            logger.error(f"Неизвестная ошибка при обработке {date_str}: {e}")
+                response = requests.get(base_url, headers=headers, params=params, timeout=30)
+                response.raise_for_status()
+                
+                data = response.json()
+                
+                if 'results' in data:
+                    all_results.extend(data['results'])
+                else:
+                    logger.warning(f"Нет данных за {date_str}")
+                
+                break  # Успех, выходим из цикла retry
+                
+            except requests.exceptions.Timeout:
+                if attempt < max_retries - 1:
+                    logger.warning(f"Таймаут за {date_str}, попытка {attempt + 2}/{max_retries}")
+                    import time
+                    time.sleep(2)  # Ждём 2 секунды перед повтором
+                else:
+                    logger.error(f"Таймаут при запросе данных за {date_str}")
+            except requests.exceptions.RequestException as e:
+                logger.error(f"Ошибка при запросе данных за {date_str}: {e}")
+                break
+            except Exception as e:
+                logger.error(f"Неизвестная ошибка при обработке {date_str}: {e}")
+                break
     
     # Преобразуем JSON в таблицу
     if all_results:
