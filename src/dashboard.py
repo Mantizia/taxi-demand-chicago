@@ -461,6 +461,251 @@ def main():
         st.warning("⚠️ Данные о важности признаков не найдены. Запустите src/feature_selection.py")
     
     st.markdown("---")
+        
+    st.subheader("Интерпретируемость моделей")
     
+    # Создаём вкладки для разных аспектов интерпретируемости и карта
+    tab1, tab2, tab3, tab4 = st.tabs([
+        " Объяснение прогноза (SHAP)",
+        " Зависимость от признаков (PDP)",
+        " Сравнение периодов",
+        " Карта поездок"
+    ])
+    
+    with tab1:
+        st.markdown("### Объяснение отдельного прогноза")
+        st.markdown("Выберите дату и район, чтобы увидеть вклад каждого признака в прогноз.")
+        
+        # Загрузка SHAP-значений
+        shap_path = Path('data/processed/shap_values.csv')
+        
+        if not shap_path.exists():
+            st.warning("⚠️ SHAP-значения не найдены")
+        else:
+            shap_df = pd.read_csv(shap_path)
+            
+            # Определяем список признаков (без метаданных)
+            meta_cols = ['hour', 'pickup_community_area', 'trip_count']
+            feature_cols = [col for col in shap_df.columns if col not in meta_cols]
+            
+            # Фильтры выбора
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                # Получаем доступные даты из SHAP-файла
+                shap_df['hour_dt'] = pd.to_datetime(shap_df['hour'])
+                available_dates = sorted(shap_df['hour_dt'].dt.date.unique())
+                
+                selected_date = st.date_input(
+                    "Выберите дату:",
+                    value=available_dates[0] if available_dates else min_date.date(),
+                    min_value=min(available_dates) if available_dates else min_date.date(),
+                    max_value=max(available_dates) if available_dates else max_date.date()
+                )
+            
+            with col2:
+                selected_area = st.selectbox(
+                    "Выберите район:",
+                    options=selected_area_names
+                )
+            
+            # Находим ID района
+            area_id = None
+            for area, name in zip(all_areas, all_area_names):
+                if name == selected_area:
+                    area_id = area
+                    break
+            
+            # Ищем данные в SHAP-файле
+            selected_date_str = pd.Timestamp(selected_date).strftime('%Y-%m-%d %H:%M:%S')
+            
+            mask = (
+                (shap_df['hour'] == selected_date_str) & 
+                (shap_df['pickup_community_area'] == area_id)
+            )
+            matched_rows = shap_df[mask]
+            
+            if len(matched_rows) > 0:
+                # Берём первую найденную строку
+                shap_row = matched_rows.iloc[0]
+                actual_value = shap_row['trip_count']
+                
+                # Получаем только SHAP-значения (без метаданных)
+                shap_values_row = shap_row[feature_cols]
+                
+                # Показываем результат
+                st.markdown(f"**Прогноз для {selected_date} в районе {selected_area}:**")
+                st.info(f" Фактическое значение: **{int(actual_value)}** поездок")
+                
+                # Сортируем признаки по абсолютному значению SHAP
+                shap_sorted = shap_values_row.abs().sort_values(ascending=False).head(10)
+                
+                fig_shap = go.Figure()
+                
+                fig_shap.add_trace(go.Bar(
+                    y=shap_sorted.index,
+                    x=shap_sorted.values,
+                    orientation='h',
+                    marker_color=['blue' if shap_values_row[feat] > 0 else 'red' 
+                                 for feat in shap_sorted.index],
+                    text=[f"{shap_values_row[feat]:.2f}" for feat in shap_sorted.index],
+                    textposition='auto'
+                ))
+                
+                fig_shap.update_layout(
+                    title='Признаки по влиянию на прогноз',
+                    xaxis_title='Вклад признака',
+                    yaxis_title='Признак',
+                    template='plotly_white'
+                )
+                
+                st.plotly_chart(fig_shap, use_container_width=True)
+                
+                # Пояснение
+                st.markdown("""
+                **Обозначения:**  
+                🔵 — признаки, которые увеличили прогноз  
+                🔴 — признаки, которые уменьшили прогноз
+                """)
+            else:
+                st.warning(f"Нет SHAP-данных для {selected_date} в районе {selected_area}. "
+                          f"Попробуйте другую дату.")
+    
+    with tab2:
+        st.markdown("### Зависимость прогноза от значения признака (Partial Dependence Plots)")
+        st.markdown("Графики показывают, как изменяется прогноз при изменении значения признака")
+        
+        pdp_path = Path('data/processed/pdp_plots.png')
+        
+        if pdp_path.exists():
+            st.image(str(pdp_path), caption='PDP для 3 признаков', width='stretch')
+        else:
+            st.warning("⚠️ PDP графики не найдены")
+    
+    with tab3:
+        st.markdown("### Сравнение важности признаков между периодами")
+        st.markdown("Сравнение структуры важности признаков")
+        
+        comparison_path = Path('data/processed/feature_importance_comparison.csv')
+        
+        if comparison_path.exists():
+            comparison_df = pd.read_csv(comparison_path)
+            
+            # Берём признаки
+            top_10 = comparison_df.head(10)
+            
+            fig_comparison = go.Figure()
+            
+            fig_comparison.add_trace(go.Bar(
+                y=top_10['feature'],
+                x=top_10['importance_january'],
+                name='Январь 2024',
+                orientation='h',
+                marker_color='blue'
+            ))
+            
+            fig_comparison.add_trace(go.Bar(
+                y=top_10['feature'],
+                x=top_10['importance_february'],
+                name='Февраль 2024',
+                orientation='h',
+                marker_color='orange'
+            ))
+            
+            fig_comparison.update_layout(
+                title='Важность признаков',
+                xaxis_title='Важность признака',
+                yaxis_title='Признак',
+                template='plotly_white',
+                barmode='group',
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+            )
+            
+            st.plotly_chart(fig_comparison, use_container_width=True)
+            
+            # Анализ изменений
+            st.markdown("### Анализ изменений")
+            
+            # Находим признаки с наибольшим изменением
+            comparison_df['diff'] = (comparison_df['importance_february'] - comparison_df['importance_january']).abs()
+            top_changes = comparison_df.nlargest(3, 'diff')
+            
+            st.markdown("**Признаки с наибольшим изменением важности:**")
+            for idx, row in top_changes.iterrows():
+                change = row['importance_february'] - row['importance_january']
+                direction = "увеличилась" if change > 0 else "уменьшилась"
+                st.markdown(f"- **{row['feature']}**: важность {direction} на {abs(change):.2f}")
+        else:
+            st.warning("⚠️ Данные сравнения не найдены. Запустите src/interpretability.py")
+    
+    with tab4:
+        st.markdown("### Географическое распределение спроса на такси")
+        st.markdown("Карта показывает плотность поездок по районам Чикаго. Размер и цвет точки отражают количество поездок.")
+        
+        # Реальные координаты центров районов Чикаго
+        AREA_COORDINATES = {
+            3.0: {'lat': 41.8486, 'lon': -87.6156},   # Douglas
+            6.0: {'lat': 41.8781, 'lon': -87.6598},   # Near West Side
+            7.0: {'lat': 41.9403, 'lon': -87.6542},   # Lake View
+            8.0: {'lat': 41.8986, 'lon': -87.6279},   # Near North Side
+            14.0: {'lat': 41.9536, 'lon': -87.7298},  # Irving Park
+            23.0: {'lat': 41.9214, 'lon': -87.6467},  # Lincoln Park
+            27.0: {'lat': 41.9292, 'lon': -87.7073},  # Logan Square
+            28.0: {'lat': 41.9003, 'lon': -87.6773},  # West Town
+            32.0: {'lat': 41.8781, 'lon': -87.6298},  # Loop (Downtown)
+            33.0: {'lat': 41.8581, 'lon': -87.6198},  # Near South Side
+            56.0: {'lat': 41.7736, 'lon': -87.7098},  # West Lawn
+            76.0: {'lat': 41.9786, 'lon': -87.9048},  # O'Hare Airport
+            77.0: {'lat': 41.9886, 'lon': -87.8048},  # Edison Park
+        }
+        
+        # Агрегируем по районам (только сумма поездок)
+        map_data = df.groupby('pickup_community_area').agg({
+            'trip_count': 'sum',
+            'area_name': 'first'
+        }).reset_index()
+        
+        # Добавляем реальные координаты центров районов
+        map_data['latitude'] = map_data['pickup_community_area'].map(
+            lambda x: AREA_COORDINATES.get(x, {}).get('lat', 41.8781)
+        )
+        map_data['longitude'] = map_data['pickup_community_area'].map(
+            lambda x: AREA_COORDINATES.get(x, {}).get('lon', -87.6298)
+        )
+        
+        # Создаём логарифмическую шкалу для размера точек
+        import numpy as np
+        map_data['trip_count_log'] = np.log1p(map_data['trip_count'])
+        
+        fig_map = px.scatter_map(
+            map_data,
+            lat='latitude',
+            lon='longitude',
+            size='trip_count_log',
+            color='trip_count',
+            hover_name='area_name',
+            hover_data={
+                'trip_count': True,
+                'trip_count_log': False,
+                'latitude': False,
+                'longitude': False
+            },
+            color_continuous_scale='plasma',  
+            size_max=25,
+            zoom=10,
+            center={'lat': 41.8781, 'lon': -87.6298},
+            title='Плотность поездок по районам Чикаго'
+        )
+          
+        st.plotly_chart(fig_map, use_container_width=True)
+        
+        # Дополнительная информация
+        st.markdown("### Районы по количеству поездок")
+        
+        top_areas = map_data.nlargest(5, 'trip_count')[['area_name', 'trip_count', 'latitude', 'longitude']]
+        top_areas.columns = ['Район', 'Всего поездок', 'Широта', 'Долгота']
+        
+        st.dataframe(top_areas, use_container_width=True)
+        
 if __name__ == '__main__':
     main()
